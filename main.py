@@ -1,282 +1,373 @@
 """
-energy_model.py
-===============
-Physics-based energy consumption model for a lunar rover.
+main.py
+=======
+LunaRover AI — Primary entry point.
 
-Models:
-  - Gravitational climbing cost (slope-dependent)
-  - Rolling resistance on regolith
-  - Wheel slip energy loss
-  - Base electrical draw (sensors, comms, compute)
-  - Solar power regeneration (optional)
-
-All values in SI units (Joules, Watts, metres, kg).
+Orchestrates the full simulation pipeline:
+  1. Generate synthetic lunar terrain
+  2. Detect obstacles (multi-modal)
+  3. Plan mission waypoints
+  4. Execute A* path planning
+  5. Simulate rover traversal
+  6. Update SLAM occupancy map
+  7. Estimate energy consumption
+  8. Evaluate performance metrics
+  9. Render and save all visualizations
+  10. Print mission report
 """
 
-import math
+import os
+import sys
+import time
+import argparse
 import numpy as np
-from typing import List, Tuple, Optional
-from dataclasses import dataclass
+
+# Ensure src/ is importable
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
+
+from terrain_generator  import LunarTerrainGenerator
+from rover_model        import RoverModel, RoverConfig
+from obstacle_detection import ObstacleDetector
+from path_planner       import PathPlanner
+from mapping            import OccupancyGridMapper, LidarSensor
+from mission_planner    import MissionPlanner
+from energy_model       import EnergyModel
+from visualization      import (
+    plot_terrain,
+    plot_obstacle_map,
+    plot_path,
+    plot_slam_map,
+    plot_energy_profile,
+    plot_terrain_classification,
+    plot_3d_terrain,
+    plot_mission_dashboard,
+    plot_performance_metrics,
+)
 
 
 # ---------------------------------------------------------------------------
-# Physical constants
+# Helpers
 # ---------------------------------------------------------------------------
 
-LUNAR_GRAVITY     = 1.62   # m/s²   (Moon surface gravity)
-REGOLITH_ROLLING  = 0.15   # Rolling resistance coefficient (lunar regolith)
-WHEEL_EFFICIENCY  = 0.85   # Drive-train efficiency
+def _safe_start_goal(terrain, margin: int = 10):
+    """Pick a safe start and goal that avoids hazard zones."""
+    H, W = terrain.heightmap.shape
+    hazard = terrain.hazard_map
+
+    def _find_safe(r0, c0, search_r, search_c):
+        for dr in range(-5, 6):
+            for dc in range(-5, 6):
+                r, c = r0 + dr * search_r, c0 + dc * search_c
+                r, c = np.clip(r, 0, H - 1), np.clip(c, 0, W - 1)
+                if not hazard[r, c]:
+                    return (int(r), int(c))
+        return (r0, c0)
+
+    start = _find_safe(margin, margin, 1, 1)
+    goal  = _find_safe(H - margin, W - margin, -1, -1)
+    return start, goal
 
 
-# ---------------------------------------------------------------------------
-# Rover power budget dataclass
-# ---------------------------------------------------------------------------
-
-@dataclass
-class PowerBudget:
-    """Breakdown of power consumption for a single time step."""
-    propulsion_w: float = 0.0       # Drive motors
-    climbing_w: float   = 0.0       # Gravity climbing
-    slip_loss_w: float  = 0.0       # Wheel slip dissipation
-    base_draw_w: float  = 0.0       # Avionics / sensors / comms
-    solar_gain_w: float = 0.0       # Solar panel recharge (negative cost)
-
-    @property
-    def net_power_w(self) -> float:
-        return (self.propulsion_w + self.climbing_w +
-                self.slip_loss_w + self.base_draw_w - self.solar_gain_w)
-
-    @property
-    def total_draw_w(self) -> float:
-        return self.propulsion_w + self.climbing_w + self.slip_loss_w + self.base_draw_w
+def _ensure_dirs(*dirs):
+    for d in dirs:
+        os.makedirs(d, exist_ok=True)
 
 
 # ---------------------------------------------------------------------------
-# Energy model
+# Main simulation
 # ---------------------------------------------------------------------------
 
-class EnergyModel:
-    """
-    Estimates energy consumption for each rover traversal step.
+def run_simulation(grid_size: int = 96,
+                   seed: int = 42,
+                   algorithm: str = "astar",
+                   n_craters: int = 20,
+                   n_waypoints: int = 5,
+                   results_dir: str = "results",
+                   verbose: bool = True) -> dict:
 
-    Parameters
-    ----------
-    mass_kg        : Rover mass.
-    wheel_radius_m : Drive wheel radius.
-    base_power_w   : Constant electrical draw (avionics, sensors).
-    solar_power_w  : Peak solar panel output (0 = no solar).
-    cell_size_m    : Physical size of one grid cell (metres).
-    """
+    _ensure_dirs(results_dir, "data")
+    t0 = time.time()
 
-    def __init__(self,
-                 mass_kg: float = 180.0,
-                 wheel_radius_m: float = 0.27,
-                 base_power_w: float = 45.0,
-                 solar_power_w: float = 120.0,
-                 cell_size_m: float = 1.0):
-        self.mass_kg = mass_kg
-        self.wheel_radius_m = wheel_radius_m
-        self.base_power_w = base_power_w
-        self.solar_power_w = solar_power_w
-        self.cell_size_m = cell_size_m
+    # ------------------------------------------------------------------ #
+    # 1. Terrain generation
+    # ------------------------------------------------------------------ #
+    print("\n[1/9] Generating lunar terrain …")
+    terrain = LunarTerrainGenerator(
+        grid_size=grid_size,
+        roughness=0.55,
+        n_craters=n_craters,
+        rock_density=0.012,
+        seed=seed,
+    ).generate()
 
-        # Accumulated history
-        self._history: List[PowerBudget] = []
-        self._total_energy_j: float = 0.0
-        self._total_solar_j: float = 0.0
+    if verbose:
+        summary = terrain.summary()
+        print(f"      Grid: {grid_size}×{grid_size}  |  "
+              f"Hazard fraction: {summary['hazard_fraction']:.2%}  |  "
+              f"Mean slope: {summary['slope_mean']:.3f}")
 
-    # ------------------------------------------------------------------
-    # Per-step energy calculation
-    # ------------------------------------------------------------------
+    plot_terrain(terrain.heightmap,
+                 save_path=os.path.join(results_dir, "terrain_heightmap.png"))
+    plot_3d_terrain(terrain.heightmap,
+                    save_path=os.path.join(results_dir, "terrain_3d.png"))
 
-    def compute_step_energy(self,
-                             from_cell: Tuple[int, int],
-                             to_cell: Tuple[int, int],
-                             slope_magnitude: float,
-                             speed_ms: float,
-                             elevation_delta: float = 0.0,
-                             illuminated: bool = True) -> Tuple[float, PowerBudget]:
-        """
-        Compute energy consumed (Wh) for one traversal step.
+    # ------------------------------------------------------------------ #
+    # 2. Obstacle detection
+    # ------------------------------------------------------------------ #
+    print("[2/9] Detecting obstacles …")
+    detector = ObstacleDetector(slope_threshold=0.28,
+                                 sun_azimuth_deg=40.0,
+                                 sun_elevation_deg=12.0)
+    obstacle_map = detector.detect(terrain.heightmap, terrain.slope_map)
+    plot_obstacle_map(terrain.heightmap, obstacle_map,
+                      save_path=os.path.join(results_dir, "obstacle_map.png"))
+    plot_terrain_classification(
+        detector.ai_labels if detector.ai_labels is not None else terrain.terrain_labels,
+        save_path=os.path.join(results_dir, "terrain_classification.png"),
+    )
 
-        Parameters
-        ----------
-        from_cell        : (row, col) source cell.
-        to_cell          : (row, col) destination cell.
-        slope_magnitude  : Normalised slope [0, 1].
-        speed_ms         : Rover speed (m/s).
-        elevation_delta  : Signed elevation change (normalised units).
-        illuminated      : Whether the rover is in sunlight (for solar).
+    # ------------------------------------------------------------------ #
+    # 3. Safe start / goal
+    # ------------------------------------------------------------------ #
+    start, goal = _safe_start_goal(terrain, margin=8)
+    print(f"[3/9] Start={start}  Goal={goal}")
 
-        Returns
-        -------
-        (energy_wh, PowerBudget)
-        """
-        dr = to_cell[0] - from_cell[0]
-        dc = to_cell[1] - from_cell[1]
-        dist_cells = math.sqrt(dr ** 2 + dc ** 2)
-        dist_m = dist_cells * self.cell_size_m
+    # ------------------------------------------------------------------ #
+    # 4. Mission planning
+    # ------------------------------------------------------------------ #
+    print("[4/9] Planning mission waypoints …")
+    mission = MissionPlanner(
+        rover_start=start,
+        battery_capacity_wh=1500.0,
+        energy_per_cell=0.45,
+        grid_size=grid_size,
+    )
+    science_targets = MissionPlanner.generate_science_targets(
+        terrain.heightmap, terrain.slope_map,
+        n_targets=n_waypoints, seed=seed,
+    )
+    for wp in science_targets:
+        mission.add_waypoint(wp)
+    mission.add_checkpoint(goal[0], goal[1], "GOAL", priority=1)
+    mission.set_return_base()
+    mission.build_queue(strategy="priority")
+    mission.start_mission()
 
-        if dist_m < 1e-9 or speed_ms < 1e-9:
-            budget = PowerBudget(base_draw_w=self.base_power_w)
-            return 0.0, budget
+    all_waypoints = list(mission.queue)
+    waypoint_cells = [start] + [wp.position for wp in all_waypoints]
 
-        # Time for this step (s)
-        dt_s = dist_m / speed_ms
+    # ------------------------------------------------------------------ #
+    # 5. Path planning
+    # ------------------------------------------------------------------ #
+    print(f"[5/9] Planning path ({algorithm.upper()}) through "
+          f"{len(waypoint_cells)} waypoints …")
+    cost_map = terrain.get_traversal_cost(slope_weight=2.5, hazard_penalty=1e7)
+    planner  = PathPlanner(cost_map, algorithm=algorithm,
+                            obstacle_inflation=2)
+    full_path, plan_cost = planner.plan_multi_waypoint(waypoint_cells)
 
-        # --- Propulsion (rolling resistance) ---
-        F_roll = REGOLITH_ROLLING * self.mass_kg * LUNAR_GRAVITY * math.cos(
-            math.asin(min(slope_magnitude, 0.99))
-        )
-        P_roll = F_roll * speed_ms / WHEEL_EFFICIENCY
+    stats = planner.path_statistics(full_path)
+    if verbose:
+        print(f"      Path cells: {stats.get('num_cells', 0)}  |  "
+              f"Length: {stats.get('geometric_length', 0):.1f} cells  |  "
+              f"Tortuosity: {stats.get('tortuosity', 0):.3f}")
 
-        # --- Climbing (potential energy) ---
-        # Convert normalised elevation delta to approx metres
-        delta_h_m = elevation_delta * 50.0   # 50 m ~ full normalised range
-        if delta_h_m > 0:
-            F_climb = self.mass_kg * LUNAR_GRAVITY * math.sin(
-                math.atan2(delta_h_m, dist_m)
-            )
-            P_climb = F_climb * speed_ms / WHEEL_EFFICIENCY
-        else:
-            P_climb = 0.0
+    plot_path(terrain.heightmap, cost_map, full_path,
+              waypoints=all_waypoints,
+              title=f"{algorithm.upper()} Planned Path",
+              save_path=os.path.join(results_dir, "planned_path.png"))
 
-        # --- Wheel slip loss ---
-        slip_factor = slope_magnitude ** 1.5   # Higher on steep terrain
-        P_slip = P_roll * slip_factor * 0.20
+    # ------------------------------------------------------------------ #
+    # 6. Energy estimation
+    # ------------------------------------------------------------------ #
+    print("[6/9] Estimating energy consumption …")
+    energy_model = EnergyModel(
+        mass_kg=180.0,
+        base_power_w=45.0,
+        solar_power_w=120.0,
+        cell_size_m=1.0,
+    )
+    total_energy_wh, per_step_energy = energy_model.estimate_path_energy(
+        full_path,
+        terrain.slope_map,
+        terrain.heightmap,
+        speed_ms=0.22,
+        illumination_map=detector.shadow_mask,
+    )
+    if verbose:
+        print(f"      Total energy: {total_energy_wh:.2f} Wh  |  "
+              f"Steps: {len(per_step_energy)}  |  "
+              f"Solar offset: {energy_model.total_solar_wh:.2f} Wh")
 
-        # --- Solar gain ---
-        P_solar = self.solar_power_w if illuminated else 0.0
+    # ------------------------------------------------------------------ #
+    # 7. Rover simulation + SLAM mapping
+    # ------------------------------------------------------------------ #
+    print("[7/9] Simulating rover traversal + SLAM mapping …")
+    rover_cfg = RoverConfig(
+        max_speed_ms=0.28,
+        battery_capacity_wh=1500.0,
+        sensor_range_cells=14,
+    )
+    rover = RoverModel(
+        config=rover_cfg,
+        start=start,
+        heightmap=terrain.heightmap,
+        slope_map=terrain.slope_map,
+        noise_sigma=0.0,
+    )
 
-        budget = PowerBudget(
-            propulsion_w=P_roll,
-            climbing_w=P_climb,
-            slip_loss_w=P_slip,
-            base_draw_w=self.base_power_w,
-            solar_gain_w=P_solar,
-        )
+    lidar  = LidarSensor(max_range=14, fov_deg=360.0, n_rays=72)
+    mapper = OccupancyGridMapper(grid_size=grid_size, sensor=lidar)
 
-        # Energy in Wh
-        energy_j = budget.net_power_w * dt_s
-        energy_wh = max(0.0, energy_j / 3600.0)
+    # Initial scan at start
+    mapper.update(start, obstacle_map, heading_rad=rover.state.heading_rad)
 
-        self._history.append(budget)
-        self._total_energy_j += max(0.0, energy_j)
-        self._total_solar_j  += P_solar * dt_s
+    # Follow path in chunks, updating SLAM at each step
+    for i, wp_pos in enumerate(full_path):
+        ecost = per_step_energy[i] if i < len(per_step_energy) else 0.5
+        ok = rover.step_to(wp_pos[0], wp_pos[1], energy_cost=ecost)
+        mapper.update(rover.state.position, obstacle_map,
+                      heading_rad=rover.state.heading_rad)
+        if not ok:
+            print("      Battery depleted — rover halted.")
+            break
 
-        return energy_wh, budget
+        # Mark waypoints reached
+        for wp in all_waypoints:
+            if (not wp.visited and
+                    wp.position == wp_pos and
+                    not wp.visited):
+                dist_m = rover.state.odometry_m
+                mission.mark_waypoint_reached(wp, dist_m, ecost)
 
-    # ------------------------------------------------------------------
-    # Path-level energy estimation
-    # ------------------------------------------------------------------
+    mission.complete_mission()
 
-    def estimate_path_energy(self,
-                              path: List[Tuple[int, int]],
-                              slope_map: np.ndarray,
-                              heightmap: np.ndarray,
-                              speed_ms: float = 0.2,
-                              illumination_map: Optional[np.ndarray] = None
-                              ) -> Tuple[float, List[float]]:
-        """
-        Estimate total energy for an entire path.
+    slam_summary = mapper.summary()
+    if verbose:
+        print(f"      Exploration coverage: "
+              f"{slam_summary['exploration_coverage_pct']}%  |  "
+              f"Frontiers remaining: {slam_summary['frontier_count']}")
 
-        Returns
-        -------
-        (total_energy_wh, per_step_energies)
-        """
-        if len(path) < 2:
-            return 0.0, []
+    plot_slam_map(
+        mapper.probability_map,
+        mapper.known_mask,
+        frontier_cells=mapper.frontier_cells,
+        rover_path=rover.log.path_xy,
+        save_path=os.path.join(results_dir, "slam_map.png"),
+    )
 
-        H, W = slope_map.shape
-        per_step: List[float] = []
+    # ------------------------------------------------------------------ #
+    # 8. Energy visualization
+    # ------------------------------------------------------------------ #
+    plot_energy_profile(
+        rover.log.battery_history,
+        per_step_energy,
+        capacity_wh=1500.0,
+        save_path=os.path.join(results_dir, "energy_profile.png"),
+    )
 
-        for i in range(len(path) - 1):
-            r0, c0 = path[i]
-            r1, c1 = path[i + 1]
-            r0c = np.clip(r0, 0, H - 1); c0c = np.clip(c0, 0, W - 1)
-            r1c = np.clip(r1, 0, H - 1); c1c = np.clip(c1, 0, W - 1)
+    # ------------------------------------------------------------------ #
+    # 9. Performance evaluation
+    # ------------------------------------------------------------------ #
+    print("[8/9] Evaluating performance …")
+    report = mission.mission_report()
 
-            slope = float(slope_map[r1c, c1c])
-            elev_delta = float(heightmap[r1c, c1c] - heightmap[r0c, c0c])
+    battery_used = (1500.0 - float(rover.log.battery_history[-1]))
+    battery_efficiency = rover.state.odometry_m / (battery_used + 1e-9)
 
-            illuminated = True
-            if illumination_map is not None:
-                illuminated = bool(not illumination_map[r1c, c1c])
+    metrics = {
+        "Path Length (cells)"   : float(stats.get("num_cells", 0)),
+        "Tortuosity"            : float(stats.get("tortuosity", 1.0)),
+        "Energy Used (Wh)"      : round(total_energy_wh, 2),
+        "Solar Offset (Wh)"     : round(energy_model.total_solar_wh, 2),
+        "Coverage (%)"          : slam_summary["exploration_coverage_pct"],
+        "Frontiers Remaining"   : float(slam_summary["frontier_count"]),
+        "WPs Completed"         : float(report["waypoints_completed"]),
+        "Science Score"         : float(report["total_science_value"]),
+        "m per Wh"              : round(battery_efficiency, 3),
+    }
 
-            # Slope-adjusted speed
-            speed_factor = max(0.2, 1.0 - slope * 1.5)
-            step_speed = speed_ms * speed_factor
+    plot_performance_metrics(metrics,
+                              save_path=os.path.join(results_dir,
+                                                      "performance_metrics.png"))
 
-            e_wh, _ = self.compute_step_energy(
-                (r0, c0), (r1, c1),
-                slope_magnitude=slope,
-                speed_ms=step_speed,
-                elevation_delta=elev_delta,
-                illuminated=illuminated,
-            )
-            per_step.append(e_wh)
+    # ------------------------------------------------------------------ #
+    # Dashboard
+    # ------------------------------------------------------------------ #
+    print("[9/9] Rendering mission dashboard …")
+    plot_mission_dashboard(
+        heightmap=terrain.heightmap,
+        obstacle_map=obstacle_map,
+        path=full_path,
+        battery_history=rover.log.battery_history,
+        per_step_energy=per_step_energy,
+        slam_prob=mapper.probability_map,
+        known_mask=mapper.known_mask,
+        terrain_labels=(detector.ai_labels if detector.ai_labels is not None
+                        else terrain.terrain_labels),
+        waypoints=all_waypoints,
+        mission_report=report,
+        capacity_wh=1500.0,
+        save_path=os.path.join(results_dir, "mission_dashboard.png"),
+    )
 
-        return sum(per_step), per_step
+    # ------------------------------------------------------------------ #
+    # Text report
+    # ------------------------------------------------------------------ #
+    mission.print_report()
+    report_path = os.path.join(results_dir, "mission_report.txt")
+    with open(report_path, "w") as f:
+        f.write("LunaRover AI — Mission Report\n")
+        f.write("=" * 55 + "\n")
+        for k, v in report.items():
+            f.write(f"  {k:<28}: {v}\n")
+        f.write("\nPerformance Metrics\n")
+        f.write("-" * 35 + "\n")
+        for k, v in metrics.items():
+            f.write(f"  {k:<28}: {v}\n")
+        f.write(f"\nTotal wall-clock time : {time.time() - t0:.1f} s\n")
 
-    # ------------------------------------------------------------------
-    # Battery range estimator
-    # ------------------------------------------------------------------
+    print(f"\n✓ All outputs saved to '{results_dir}/'")
+    print(f"  Wall-clock time: {time.time() - t0:.1f} s\n")
 
-    def max_range_cells(self,
-                        battery_wh: float,
-                        avg_slope: float = 0.15,
-                        speed_ms: float = 0.2) -> float:
-        """
-        Estimate maximum travel distance (in cells) given current battery.
-        Uses average flat-terrain energy per cell as baseline.
-        """
-        dummy_from = (0, 0)
-        dummy_to   = (1, 0)
-        e_per_cell, _ = self.compute_step_energy(
-            dummy_from, dummy_to,
-            slope_magnitude=avg_slope,
-            speed_ms=speed_ms,
-        )
-        if e_per_cell < 1e-9:
-            return float("inf")
-        return battery_wh / e_per_cell
+    return {
+        "terrain": terrain,
+        "obstacle_map": obstacle_map,
+        "path": full_path,
+        "rover": rover,
+        "mapper": mapper,
+        "mission_report": report,
+        "metrics": metrics,
+    }
 
-    # ------------------------------------------------------------------
-    # History & diagnostics
-    # ------------------------------------------------------------------
 
-    @property
-    def total_energy_wh(self) -> float:
-        return self._total_energy_j / 3600.0
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 
-    @property
-    def total_solar_wh(self) -> float:
-        return self._total_solar_j / 3600.0
+def _parse_args():
+    p = argparse.ArgumentParser(
+        description="LunaRover AI — Autonomous Lunar Rover Simulation"
+    )
+    p.add_argument("--grid_size",   type=int,   default=96,     help="Terrain grid size")
+    p.add_argument("--seed",        type=int,   default=42,     help="Random seed")
+    p.add_argument("--algorithm",   type=str,   default="astar",
+                   choices=["astar", "dijkstra"], help="Path planning algorithm")
+    p.add_argument("--n_craters",   type=int,   default=20,     help="Number of craters")
+    p.add_argument("--n_waypoints", type=int,   default=5,      help="Science targets")
+    p.add_argument("--results_dir", type=str,   default="results", help="Output directory")
+    p.add_argument("--quiet",       action="store_true", help="Suppress verbose output")
+    return p.parse_args()
 
-    def power_history(self) -> np.ndarray:
-        """Return array of net power draw (W) per recorded step."""
-        return np.array([b.net_power_w for b in self._history])
 
-    def energy_breakdown(self) -> dict:
-        """Aggregate power budget across all steps."""
-        if not self._history:
-            return {}
-        prop  = sum(b.propulsion_w for b in self._history)
-        climb = sum(b.climbing_w   for b in self._history)
-        slip  = sum(b.slip_loss_w  for b in self._history)
-        base  = sum(b.base_draw_w  for b in self._history)
-        solar = sum(b.solar_gain_w for b in self._history)
-        total = prop + climb + slip + base
-        return {
-            "propulsion_pct" : round(100 * prop  / (total + 1e-9), 1),
-            "climbing_pct"   : round(100 * climb / (total + 1e-9), 1),
-            "slip_loss_pct"  : round(100 * slip  / (total + 1e-9), 1),
-            "base_draw_pct"  : round(100 * base  / (total + 1e-9), 1),
-            "solar_offset_wh": round(self.total_solar_wh, 2),
-            "net_energy_wh"  : round(self.total_energy_wh, 2),
-        }
-
-    def reset(self) -> None:
-        self._history.clear()
-        self._total_energy_j = 0.0
-        self._total_solar_j  = 0.0
+if __name__ == "__main__":
+    args = _parse_args()
+    run_simulation(
+        grid_size   = args.grid_size,
+        seed        = args.seed,
+        algorithm   = args.algorithm,
+        n_craters   = args.n_craters,
+        n_waypoints = args.n_waypoints,
+        results_dir = args.results_dir,
+        verbose     = not args.quiet,
+    )
